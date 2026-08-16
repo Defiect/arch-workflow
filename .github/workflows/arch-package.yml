@@ -1,0 +1,247 @@
+name: Arch package (reusable)
+
+# Reusable workflow: build a pacman package from a PKGBUILD in the calling
+# repository, QA it with namcap, install-test it in a clean container, and
+# (for release events) upload the artifacts to the GitHub release.
+#
+# The caller provides a PKGBUILD (default: packaging/arch/PKGBUILD) whose
+# source array is expected to reference "${pkgname}-${pkgver}.tar.gz"; this
+# workflow generates that tarball with `git archive` and overrides pkgver
+# from `git describe --tags`. Keep `options=('!debug')` in the PKGBUILD to
+# avoid the debug-split package that archlinux:base-devel enables.
+#
+# Example caller:
+#
+#   name: Release Linux x86_64
+#   on:
+#     release:
+#       types: [published]
+#     workflow_dispatch:
+#   permissions:
+#     contents: write
+#   jobs:
+#     arch-package:
+#       uses: Defiect/arch-workflow/.github/workflows/arch-package.yml@main
+#       with:
+#         pkgname: myproject
+#         build-packages: rust
+#         smoke-test: myproject --version
+
+on:
+  workflow_call:
+    inputs:
+      pkgname:
+        description: "Package name; must match pkgname in the PKGBUILD"
+        required: true
+        type: string
+      pkgbuild-path:
+        description: "Path to the PKGBUILD within the calling repository"
+        required: false
+        type: string
+        default: packaging/arch/PKGBUILD
+      build-packages:
+        description: "Space-separated pacman packages needed at build time (compilers, etc)"
+        required: false
+        type: string
+        default: ""
+      smoke-test:
+        description: "Shell command(s) run after install to verify the package works"
+        required: false
+        type: string
+        default: ""
+      binary-tarball-paths:
+        description: "Space-separated installed paths to also publish as a plain tar.gz (e.g. usr/bin/mytool); empty disables the tarball"
+        required: false
+        type: string
+        default: ""
+      namcap-strict:
+        description: "Fail the build on namcap errors"
+        required: false
+        type: boolean
+        default: true
+      run-checks:
+        description: "Pass false to skip the PKGBUILD check() function (--nocheck)"
+        required: false
+        type: boolean
+        default: true
+      submodules:
+        description: "Checkout submodules ('false', 'true', or 'recursive')"
+        required: false
+        type: string
+        default: "false"
+    outputs:
+      pkgver:
+        description: "The pacman-normalized package version that was built"
+        value: ${{ jobs.build.outputs.pkgver }}
+      artifact-name:
+        description: "Name of the uploaded workflow artifact containing the package"
+        value: ${{ jobs.build.outputs.artifact-name }}
+
+jobs:
+  build:
+    name: Build pacman package
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    outputs:
+      pkgver: ${{ steps.meta.outputs.pkgver }}
+      artifact-name: ${{ inputs.pkgname }}-${{ steps.meta.outputs.pkgver }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Install build tools
+        run: |
+          pacman -Syu --noconfirm --needed git namcap sudo ${{ inputs.build-packages }}
+
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: ${{ inputs.submodules }}
+
+      - name: Trust checkout path
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+      - name: Prepare package metadata
+        id: meta
+        run: |
+          raw_version="$(git describe --tags --always)"
+          pkgver="$(printf '%s' "${raw_version#v}" | sed -E 's/-/./g; s/[^A-Za-z0-9._+]/_/g')"
+          echo "pkgver=${pkgver}" >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare versioned package source
+        env:
+          PKGNAME: ${{ inputs.pkgname }}
+          PKGBUILD_PATH: ${{ inputs.pkgbuild-path }}
+        run: |
+          pkgver="${{ steps.meta.outputs.pkgver }}"
+          pkgdir="$(dirname "${PKGBUILD_PATH}")"
+          sed -i "s/^pkgver=.*/pkgver=${pkgver}/" "${PKGBUILD_PATH}"
+          git archive --format=tar.gz \
+            --prefix="${PKGNAME}-${pkgver}/" \
+            HEAD > "${pkgdir}/${PKGNAME}-${pkgver}.tar.gz"
+
+      - name: Build pacman package
+        env:
+          PKGBUILD_PATH: ${{ inputs.pkgbuild-path }}
+          RUN_CHECKS: ${{ inputs.run-checks }}
+        run: |
+          pkgdir="$(dirname "${PKGBUILD_PATH}")"
+          makepkg_args=(--force --noconfirm)
+          if [[ "${RUN_CHECKS}" != "true" ]]; then
+            makepkg_args+=(--nocheck)
+          fi
+          useradd --create-home builder
+          chown -R builder:builder "${GITHUB_WORKSPACE}"
+          sudo -u builder --preserve-env=GITHUB_WORKSPACE \
+            bash -lc "cd \"\${GITHUB_WORKSPACE}/${pkgdir}\" && makepkg ${makepkg_args[*]}"
+
+          mkdir -p dist
+          cp "${pkgdir}"/*.pkg.tar.zst dist/
+
+      - name: Package plain binary tarball
+        if: inputs.binary-tarball-paths != ''
+        env:
+          PKGNAME: ${{ inputs.pkgname }}
+          TARBALL_PATHS: ${{ inputs.binary-tarball-paths }}
+        run: |
+          stage="$(mktemp -d)"
+          for path in ${TARBALL_PATHS}; do
+            tar -xOf dist/*.pkg.tar.zst "${path}" > "${stage}/$(basename "${path}")"
+            chmod 755 "${stage}/$(basename "${path}")"
+          done
+          tar -C "${stage}" -czf "dist/${PKGNAME}-linux-x86_64.tar.gz" .
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+
+      - name: Run Arch package QA
+        env:
+          PKGBUILD_PATH: ${{ inputs.pkgbuild-path }}
+          NAMCAP_STRICT: ${{ inputs.namcap-strict }}
+        run: |
+          namcap "${PKGBUILD_PATH}" dist/*.pkg.tar.zst | tee namcap.txt
+          if [[ "${NAMCAP_STRICT}" == "true" ]] && grep -q " E: " namcap.txt; then
+            echo "namcap reported errors; failing (set namcap-strict: false to override)"
+            exit 1
+          fi
+
+      - name: Inspect package
+        run: |
+          pacman -Qip dist/*.pkg.tar.zst
+          pacman -Qlp dist/*.pkg.tar.zst
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.pkgname }}-${{ steps.meta.outputs.pkgver }}
+          path: |
+            dist/*.pkg.tar.zst
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  install-test:
+    name: Test pacman installation
+    needs: build
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Update package databases
+        run: pacman -Syu --noconfirm
+
+      - name: Download package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: dist
+
+      - name: Verify checksums
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+
+      - name: Install package with pacman
+        run: pacman -U --noconfirm dist/*.pkg.tar.zst
+
+      - name: Verify installed package
+        env:
+          PKGNAME: ${{ inputs.pkgname }}
+          SMOKE_TEST: ${{ inputs.smoke-test }}
+        run: |
+          pacman -Q "${PKGNAME}"
+          if [[ -n "${SMOKE_TEST}" ]]; then
+            bash -euxo pipefail -c "${SMOKE_TEST}"
+          fi
+
+  release:
+    name: Upload release assets
+    if: github.event_name == 'release'
+    needs:
+      - build
+      - install-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download tested package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}
+          path: dist
+
+      - name: Upload assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            --repo "${{ github.repository }}" \
+            dist/* --clobber
